@@ -51,6 +51,7 @@ db.exec(`
     total_events INTEGER NOT NULL DEFAULT 0,
     uptime_percent REAL NOT NULL DEFAULT 0,
     snapshot_ts INTEGER DEFAULT (strftime('%s', 'now')),
+    source TEXT NOT NULL DEFAULT 'log',
     UNIQUE(validator_id, epoch)
   );
 
@@ -133,6 +134,14 @@ for (const col of [
   } catch (e) {
     // Column already exists
   }
+}
+
+// 'log' for an epoch recorded by the logger, 'chain' for one rebuilt later by
+// backfill-uptime.js.
+try {
+  db.exec(`ALTER TABLE uptime_epoch_snapshots ADD COLUMN source TEXT NOT NULL DEFAULT 'log'`);
+} catch (e) {
+  // Column already exists
 }
 
 // ValidatorRewarded fires for two different things. Once per block, sent by
@@ -522,6 +531,33 @@ export function saveEpochSnapshotsBatch(snapshots) {
   return insertMany(snapshots);
 }
 
+/** Recorded rounds per epoch, summed over validators, and when it was taken. */
+export function getUptimeByEpoch() {
+  const rows = db.prepare(`
+    SELECT epoch, SUM(finalized_count) AS finalized, SUM(timeout_count) AS timeout, MIN(snapshot_ts) AS ts
+    FROM uptime_epoch_snapshots
+    GROUP BY epoch
+  `).all();
+  return new Map(rows.map((r) => [r.epoch, r]));
+}
+
+/**
+ * Replace one past epoch with rows rebuilt from the chain. snapshot_ts is when
+ * the epoch ended, because every period and weekly figure is cut by it.
+ */
+export const replaceEpochUptime = db.transaction((epoch, rows, endedAt) => {
+  db.prepare("DELETE FROM uptime_epoch_snapshots WHERE epoch = ?").run(epoch);
+  const insert = db.prepare(`
+    INSERT INTO uptime_epoch_snapshots
+      (validator_id, secp_address, epoch, finalized_count, timeout_count, total_events, uptime_percent, snapshot_ts, source)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'chain')
+  `);
+  for (const r of rows) {
+    const total = r.finalized + r.timeout;
+    insert.run(r.validatorId, r.secpAddress, epoch, r.finalized, r.timeout, total, (r.finalized / total) * 100, endedAt);
+  }
+});
+
 /**
  * Get uptime event counts grouped by validator since a given timestamp.
  * Used to aggregate events for an epoch window.
@@ -640,7 +676,8 @@ export function getNetworkUptimeByEpoch(period = "all", threshold = 98) {
       SUM(timeout_count) as timeout,
       SUM(total_events) as total,
       SUM(CASE WHEN uptime_percent < ? THEN 1 ELSE 0 END) as below_threshold,
-      MIN(snapshot_ts) as snapshot_ts
+      MIN(snapshot_ts) as snapshot_ts,
+      MIN(source) as source
     FROM uptime_epoch_snapshots
     ${tsFilter}
     GROUP BY epoch

@@ -10,12 +10,11 @@
 Validator uptime, VDP compliance and on-chain staking data for Monad, served
 as read-only REST.
 
-Uptime is read from the consensus log of our own nodes, because that is the
-only place block authorship appears. None of Monad's three real-time data
-sources carry the proposer, and the staking precompile reports only who is
-proposing right now, with no history. Running this next to a node that
-follows consensus is therefore not an implementation detail — it is what
-makes the dataset possible.
+Uptime is read live from the consensus log of our own nodes, the only place
+that names the leader of a missed round as it happens. None of Monad's three
+real-time data sources carry the proposer, and the staking precompile reports
+only who is proposing right now, with no history. Epochs the log did not cover
+are [rebuilt from the chain](#backfilling-uptime).
 
 Live: [validator-api.huginn.tech](https://validator-api.huginn.tech) ·
 [testnet](https://validator-api-testnet.huginn.tech)
@@ -73,6 +72,7 @@ graph LR
     EP[epoch transition] --> SJ[snapshot-job.js]
     UE -.->|aggregate| SJ
     SJ --> ES[uptime_epoch_snapshots<br><i>permanent</i>]
+    CH[chain] -->|backfill-uptime.js| ES
 
     UE -->|live| A1[24h uptime]
     ES -->|SUM across epochs| A2[30d / 90d / all-time]
@@ -280,6 +280,27 @@ touches the epoch the live indexer is in, and clears a recorded gap once the
 epochs covering it are complete. Rate-limited requests are retried on the next
 archive in the list. The epoch that was live when the backfill ran is picked
 up by the next run, once it has closed.
+
+### Backfilling uptime
+
+`backfill-uptime.js` rebuilds mainnet uptime for epochs the logger missed, back
+to epoch 675 (5 November 2025), where the on-chain validator set begins.
+
+```bash
+npm run backfill-uptime                 # about 3 seconds per epoch
+npm run backfill-uptime -- --check --from-epoch 1948 --to-epoch 1949
+```
+
+The leader of every round is a fixed function of the round number and the
+epoch's stakes, and the block rewards name the proposer of every block. Walking
+one along the other gives each block its round; the rounds left over were missed
+by their leaders. An epoch is stored only if all its blocks fit the schedule.
+
+It rebuilds epochs that are missing or whose recorded blocks are more than 1%
+off, and leaves the rest and the newest one alone. Rebuilt epochs carry
+`source: "chain"` in `/validators/network/uptime`, recorded ones `"log"`.
+`--check` rebuilds any range and prints it next to what is stored, without
+writing.
 
 ## Environment
 

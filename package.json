@@ -11,6 +11,7 @@
     "status-sync": "node status-sync.js",
     "index-events": "node event-indexer.js",
     "backfill": "node backfill-events.js",
+    "backfill-uptime": "node backfill-uptime.js",
     "dev": "node --watch index.js"
   },
   "dependencies": {
