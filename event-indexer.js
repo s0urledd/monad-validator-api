@@ -40,6 +40,14 @@ const CONFIRMATIONS = Number(process.env.EVENT_INDEXER_CONFIRMATIONS || 10);
 // many blocks above the edge, since the node keeps pruning while we read.
 // Nothing here depends on the error text, which differs between clients.
 const EDGE_MARGIN_BLOCKS = Number(process.env.EVENT_INDEXER_EDGE_MARGIN || 10000);
+// A node that restarts catches up with statesync and never gets the blocks it
+// jumped over: a hole in the middle of its history. Any getLogs that touches
+// one fails, so up to this many missing blocks are read from a public RPC.
+const MAX_HOLE_BLOCKS = 100000;
+const ARCHIVE_CHUNK = 100; // the public RPCs refuse larger log ranges
+const ARCHIVE_RPC_URL =
+  process.env.ARCHIVE_RPC_URL?.split(",")[0].trim() ||
+  (process.env.NETWORK === "testnet" ? "https://testnet-rpc.monad.xyz" : "https://rpc1.monad.xyz");
 
 // Optional override to backfill from a specific block on first run.
 const START_BLOCK = process.env.EVENT_INDEXER_START_BLOCK
@@ -331,8 +339,8 @@ async function eventRows(provider, decoded) {
   return rows;
 }
 
-async function indexRange(provider, fromBlock, toBlock) {
-  const logs = await rpcGetLogs(MONAD_RPC_URL, fromBlock, toBlock);
+async function indexRange(provider, fromBlock, toBlock, getLogs = nodeLogs) {
+  const logs = await getLogs(provider, fromBlock, toBlock);
   const { decoded, rewards } = aggregateLogs(logs);
   const rows = await eventRows(provider, decoded);
 
@@ -340,6 +348,42 @@ async function indexRange(provider, fromBlock, toBlock) {
   commitIndexedRange(rows, rewards, CURSOR_KEY, toBlock);
 
   return { logs: logs.length, stored: rows.length, rewardRows: rewards.length };
+}
+
+const nodeLogs = (provider, from, to) => rpcGetLogs(MONAD_RPC_URL, from, to);
+
+/**
+ * The same logs from the public RPC. It is not our node, so nothing is stored
+ * unless it is on our chain and every block has exactly one block reward.
+ */
+async function archiveLogs(provider, from, to) {
+  const res = await fetch(ARCHIVE_RPC_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const { chainId } = await provider.getNetwork();
+  if (BigInt((await res.json()).result) !== chainId) throw new Error("Archive RPC is on another chain");
+
+  const logs = [];
+  for (let a = from; a <= to; a += ARCHIVE_CHUNK) {
+    logs.push(...(await rpcGetLogs(ARCHIVE_RPC_URL, a, Math.min(a + ARCHIVE_CHUNK - 1, to))));
+  }
+  const rewarded = new Set();
+  for (const l of logs) {
+    const valid =
+      l.blockNumber >= from && l.blockNumber <= to && l.index >= 0 && l.blockTimestamp > 0 &&
+      /^0x[0-9a-f]{64}$/i.test(l.transactionHash);
+    if (!valid) throw new Error("Archive RPC returned a malformed log");
+    if (l.topics[0] !== REWARD_TOPIC || l.topics[2]?.toLowerCase() !== SENDER_TOPIC) continue;
+    if (rewarded.has(l.blockNumber)) throw new Error(`Archive RPC has two rewards for block ${l.blockNumber}`);
+    rewarded.add(l.blockNumber);
+  }
+  if (rewarded.size !== to - from + 1) {
+    throw new Error(`Archive RPC has rewards for ${rewarded.size} of ${to - from + 1} blocks`);
+  }
+  return logs;
 }
 
 // ---------- Retention edge ----------
@@ -366,16 +410,16 @@ async function logsServable(provider, block) {
 }
 
 /**
- * The oldest block in [from, recent] the node still serves logs for, or null
- * when the failure is not about retention: either `from` itself is served, or
- * `recent` is not, which means the node is unwell rather than pruned.
+ * The oldest block in [from, recent] the node still serves logs for, `from`
+ * itself included, or null when `recent` is not served either, which means the
+ * node is unwell rather than missing history.
  *
  * About twenty single-block calls for a window of a million blocks. The node
  * could report this in its error instead; until it does, we ask.
  */
 async function findRetentionEdge(provider, from, recent) {
-  if (await logsServable(provider, from)) return null;
   if (!(await logsServable(provider, recent))) return null;
+  if (await logsServable(provider, from)) return from;
 
   let lo = from; // not servable
   let hi = recent; // servable
@@ -407,23 +451,32 @@ async function runOnce(provider) {
 
   let totals = { logs: 0, stored: 0, rewardRows: 0, blocks: 0 };
   let skipped = false;
+  let holeEnd = 0; // first block after a known hole
 
   while (from <= safeHead) {
     const to = Math.min(from + CHUNK_SIZE - 1, safeHead);
 
     let result;
     try {
-      result = await indexRange(provider, from, to);
+      result = await indexRange(provider, from, to, from < holeEnd ? archiveLogs : nodeLogs);
     } catch (err) {
+      // The archive failed: nothing was stored, the next tick tries again.
+      if (from < holeEnd) throw err;
+
+      const edge = await findRetentionEdge(provider, from, safeHead);
+      // Recent blocks fail too: the node is having a bad moment, so leave the
+      // cursor alone and let the next tick retry.
+      if (edge === null) throw err;
+
+      if (edge - from <= MAX_HOLE_BLOCKS) {
+        holeEnd = Math.max(edge, from + 1);
+        log("warn", `Chunk ${from}-${to} failed (${describeError(err)}). Reading it from the archive RPC.`);
+        continue;
+      }
+
       // Skip at most once per run, so a node that keeps failing surfaces as an
       // error on /status instead of a trail of gaps.
       if (skipped) throw err;
-
-      const edge = await findRetentionEdge(provider, from, safeHead);
-      // null: the old block is still served, or recent blocks are not either.
-      // Either way this is the node having a bad moment, not history running
-      // out, so leave the cursor alone and let the next tick retry.
-      if (edge === null) throw err;
 
       const resume = Math.min(edge + EDGE_MARGIN_BLOCKS, safeHead);
       recordIndexerGap(from, resume - 1);
