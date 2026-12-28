@@ -177,6 +177,13 @@ this reads the error text, which differs between clients, and there is no
 retention size to configure, so it behaves the same on any node. On an archive
 node it never triggers.
 
+**A restarted node has a hole in its history.** Statesync jumps over the blocks
+produced while the node was down, and any `eth_getLogs` that touches them
+fails. When fewer than 100,000 blocks are missing, the indexer reads those
+chunks from `ARCHIVE_RPC_URL` instead and then goes back to the node. A chunk
+from there is stored only if the RPC is on the node's chain and every block in
+it has exactly one block reward.
+
 `/monad-api/status` also carries `last_success_utc`, `stalled` and
 `last_error`, so a stuck indexer shows as stuck rather than as a number that
 happens not to change.
@@ -293,7 +300,7 @@ up by the next run, once it has closed.
 | `EVENT_INDEXER_CHUNK` | `1000` | Blocks per `eth_getLogs` |
 | `EVENT_INDEXER_CONFIRMATIONS` | `10` | Blocks to stay behind the head |
 | `EVENT_INDEXER_START_BLOCK` | — | Backfill from here on first run |
-| `ARCHIVE_RPC_URL` | `https://rpc1.monad.xyz` | Archive(s) for the backfill, comma separated |
+| `ARCHIVE_RPC_URL` | `https://rpc1.monad.xyz` | Archive(s) for the backfill, comma separated. The live indexer uses the first one to fill holes; with `NETWORK=testnet` its default is `https://testnet-rpc.monad.xyz` |
 | `EVENT_INDEXER_EDGE_MARGIN` | `10000` | Blocks above the node's retention edge to resume from after a skip |
 | `LOG_LEVEL` | `info` | |
 
