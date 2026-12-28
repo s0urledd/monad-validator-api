@@ -367,7 +367,7 @@
           "Uptime"
         ],
         "summary": "Network-wide uptime per epoch",
-        "description": "Aggregate uptime for each epoch, with the number of validators that fell below the 98% VDP threshold in it.",
+        "description": "Aggregate uptime for each epoch, with the number of validators that fell below the 98% VDP threshold in it. `source` is `log` for an epoch recorded live and `chain` for one rebuilt from chain data.",
         "operationId": "networkUptime",
         "parameters": [
           {
@@ -396,6 +396,7 @@
                       "validator_count": 200,
                       "uptime_percent": 99.81,
                       "below_threshold": 2,
+                      "source": "log",
                       "snapshot_utc": "2026-08-30T09:12:00.000Z"
                     }
                   ]

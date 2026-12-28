@@ -372,6 +372,7 @@ router.get("/network/uptime", (req, res) => {
           ? parseFloat(((e.finalized / e.total) * 100).toFixed(2))
           : 0,
         below_threshold: e.below_threshold,
+        source: e.source,
         snapshot_ts: e.snapshot_ts,
         snapshot_utc: toISO(e.snapshot_ts)
       }))
